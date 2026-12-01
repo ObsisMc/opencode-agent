@@ -4,6 +4,8 @@ import {
   AGENT_METHODS,
   type AgentDiscoverSkills,
   type AgentDiscoveryContext,
+  createLogger,
+  createStderrLogSink,
   type HostChildProcess,
   type HostChildProcessOptions,
   type HostProcesses,
@@ -15,6 +17,7 @@ import {
   discoverOpenCode,
   invalidateOpenCodeDiscovery,
 } from "../src/handlers/discovery.ts";
+import { installLogger } from "../src/services/log.ts";
 
 /** A request the scripted CLI never answers. */
 const NO_ANSWER = Symbol("no answer");
@@ -393,6 +396,108 @@ Deno.test("a probe process that does not exit is still told to end once, and the
   assertEquals(kills.count, 1);
 });
 
+Deno.test("unknown commands are reused until they expire, then asked for again", async () => {
+  const spawns: HostChildProcessOptions[] = [];
+  // It never reports, so each probe ends its wait where the cleanup reserve begins.
+  const processes = fakeProcesses(defaultAcpAgent, spawns);
+  const cwd = uniqueWorkspace();
+  const ask = () =>
+    discoverOpenCode(
+      processes,
+      withCommands(cwd, {
+        deadline: Date.now() + AGENT_DISCOVERY_CLEANUP_RESERVE_MS + 100,
+      }),
+    );
+  assertEquals("commands" in await ask(), false);
+  const now = Date.now;
+  Date.now = () => now() + 4 * 60_000;
+  try {
+    assertEquals("commands" in await ask(), false);
+    assertEquals(spawns.length, 1, "still fresh");
+    Date.now = () => now() + 6 * 60_000;
+    await ask();
+    assertEquals(spawns.length, 2, "expired");
+  } finally {
+    Date.now = now;
+  }
+});
+
+Deno.test("a probe for an empty Skill catalog carries no _meta", async () => {
+  let sessionNew: JsonValue | undefined;
+  const cwd = uniqueWorkspace();
+  await discoverOpenCode(
+    fakeProcesses(
+      (request) => {
+        if (request.method === "initialize") {
+          return {
+            protocolVersion: 1,
+            agentCapabilities: {
+              sessionCapabilities: { additionalDirectories: {} },
+            },
+          };
+        }
+        sessionNew = request.params;
+        return defaultAcpAgent(request);
+      },
+      [],
+      { after: commandReport([]) },
+    ),
+    withCommands(cwd, {
+      skills: { readRoots: ["/skills/root"], directories: [], revision: "1" },
+    }),
+  );
+  assertEquals(sessionNew, {
+    cwd,
+    mcpServers: [],
+    additionalDirectories: ["/skills/root"],
+  });
+});
+
+for (const ending of ["exits", "closes its output"] as const) {
+  Deno.test(`when the probe process ${ending} before reporting, models are still returned`, async () => {
+    const started = Date.now();
+    const discovery = await discoverOpenCode(
+      fakeProcesses(defaultAcpAgent, [], { endsAfterSessionNew: ending }),
+      withCommands(uniqueWorkspace()),
+    );
+    assertEquals("commands" in discovery, false);
+    assertEquals(discovery.models.length, 3);
+    // The end of the conversation ended the wait; the two-second cap was not waited out.
+    assertEquals(Date.now() - started < 1_000, true);
+  });
+}
+
+Deno.test("logs at info and above carry neither the command list nor the Skill directories", async () => {
+  const lines: string[] = [];
+  installLogger(createLogger({ write: (line) => void lines.push(line) }));
+  try {
+    await discoverOpenCode(
+      fakeProcesses(defaultAcpAgent, [], {
+        after: commandReport([
+          { name: "listed-command", description: "listed-description" },
+        ]),
+      }),
+      withCommands(uniqueWorkspace(), {
+        skills: {
+          readRoots: [],
+          directories: ["/skills/listed-skill"],
+          revision: "1",
+        },
+      }),
+    );
+  } finally {
+    installLogger(createLogger(createStderrLogSink()));
+  }
+  const shown = lines.filter((line) => !/"level":"(TRACE|DEBUG)"/.test(line));
+  // The completion record is there, so the records were really captured.
+  assertEquals(shown.some((line) => line.includes('"commands":1')), true);
+  for (
+    const listed of ["listed-command", "listed-description", "listed-skill"]
+  ) {
+    assertEquals(shown.filter((line) => line.includes(listed)), [], listed);
+  }
+});
+
 Deno.test("a failed discovery is not reused, while unknown commands are", async () => {
   const spawns: HostChildProcessOptions[] = [];
   let failing = true;
@@ -656,6 +761,8 @@ function fakeProcesses(
     afterDelayMs?: number;
     /** Counts the probe processes ended. */
     kills?: { count: number };
+    /** What the CLI does shortly after it answers `session/new`, without reporting. */
+    endsAfterSessionNew?: "exits" | "closes its output";
     /** A kill is accepted, yet the process neither closes its streams nor exits. */
     staysAlive?: boolean;
   } = {},
@@ -707,6 +814,19 @@ function fakeProcesses(
                   result: answer as JsonValue,
                 },
             );
+            const ending = notifications.endsAfterSessionNew;
+            if (opensSession && ending !== undefined) {
+              // After the answer has been read, as a crash during the wait would be.
+              setTimeout(() => {
+                if (ending === "exits") {
+                  ended?.();
+                } else {
+                  open = false;
+                  stdout?.close();
+                }
+              }, 20);
+              continue;
+            }
             const after = notifications.after;
             if (opensSession && after !== undefined) {
               if (notifications.afterDelayMs === undefined) {
