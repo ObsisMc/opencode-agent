@@ -314,16 +314,22 @@ for (
     // An unanswered request is given up where the cleanup reserve begins.
     const deadline = Date.now() + AGENT_DISCOVERY_CLEANUP_RESERVE_MS +
       300;
-    await assertRejects(() =>
-      discoverOpenCode(
-        fakeProcesses(
-          (request): JsonValue | Scripted =>
-            request.method === method ? scripted : defaultAcpAgent(request),
-          [],
-          { kills },
+    // The failure must be the scripted one, or the case did not reach it.
+    await assertRejects(
+      () =>
+        discoverOpenCode(
+          fakeProcesses(
+            (request): JsonValue | Scripted =>
+              request.method === method ? scripted : defaultAcpAgent(request),
+            [],
+            { kills },
+          ),
+          withCommands(uniqueWorkspace(), { deadline }),
         ),
-        withCommands(uniqueWorkspace(), { deadline }),
-      )
+      Error,
+      scripted === NO_ANSWER
+        ? `${method} did not answer before the probe's deadline`
+        : "not ready",
     );
     assertEquals(Date.now() < deadline, true);
     assertEquals(kills.count, 1);
@@ -714,15 +720,12 @@ function fakeProcesses(
         },
         closeStdin: () => Promise.resolve(),
         kill: () => {
-          if (notifications.staysAlive) {
-            if (notifications.kills !== undefined) {
-              notifications.kills.count += 1;
-            }
-          } else if (open) {
+          // Every request counts, so a second one is caught; the process ends only once.
+          if (notifications.kills !== undefined) {
+            notifications.kills.count += 1;
+          }
+          if (open && !notifications.staysAlive) {
             open = false;
-            if (notifications.kills !== undefined) {
-              notifications.kills.count += 1;
-            }
             stdout?.close();
             ended?.();
           }
