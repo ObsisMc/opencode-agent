@@ -294,6 +294,99 @@ for (
   });
 }
 
+/** An `initialize` answer from an agent that can delete a session. */
+const DECLARES_DELETE: JsonValue = {
+  protocolVersion: 1,
+  agentCapabilities: { sessionCapabilities: { delete: {} } },
+};
+
+for (
+  const [ending, method, scripted] of [
+    ["initialize never answers", "initialize", NO_ANSWER],
+    ["session/new never answers", "session/new", NO_ANSWER],
+    ["session/new fails", "session/new", {
+      error: { code: -32603, message: "not ready" },
+    }],
+  ] as [string, string, Scripted][]
+) {
+  Deno.test(`when ${ending}, discovery fails and the probe process is ended once`, async () => {
+    const kills = { count: 0 };
+    // An unanswered request is given up where the cleanup reserve begins.
+    const deadline = Date.now() + AGENT_DISCOVERY_CLEANUP_RESERVE_MS +
+      300;
+    await assertRejects(() =>
+      discoverOpenCode(
+        fakeProcesses(
+          (request): JsonValue | Scripted =>
+            request.method === method ? scripted : defaultAcpAgent(request),
+          [],
+          { kills },
+        ),
+        withCommands(uniqueWorkspace(), { deadline }),
+      )
+    );
+    assertEquals(Date.now() < deadline, true);
+    assertEquals(kills.count, 1);
+  });
+}
+
+for (
+  const [ending, initialize, session] of [
+    ["the agent declares no delete", undefined, defaultAcpAgent],
+    [
+      "session/new names no session",
+      DECLARES_DELETE,
+      (request: Record<string, JsonValue>) =>
+        withoutSessionId(defaultAcpAgent(request)),
+    ],
+  ] as [
+    string,
+    JsonValue | undefined,
+    (request: Record<string, JsonValue>) => JsonValue,
+  ][]
+) {
+  Deno.test(`when ${ending}, nothing is deleted and the probe process is ended once`, async () => {
+    const requests: string[] = [];
+    const kills = { count: 0 };
+    const discovery = await discoverOpenCode(
+      fakeProcesses(
+        (request) => {
+          requests.push(String(request.method));
+          if (request.method !== "initialize") {
+            return session(request);
+          }
+          return initialize ?? defaultAcpAgent(request);
+        },
+        [],
+        { after: commandReport([]), kills },
+      ),
+      withCommands(uniqueWorkspace()),
+    );
+    assertEquals(discovery.models.length, 3);
+    assertEquals(requests, ["initialize", "session/new"]);
+    assertEquals(kills.count, 1);
+  });
+}
+
+Deno.test("a probe process that does not exit is still told to end once, and the answer does not wait for it", async () => {
+  const kills = { count: 0 };
+  const deadline = Date.now() + AGENT_DISCOVERY_CLEANUP_RESERVE_MS +
+    1_000;
+  // It keeps its streams open and never reports an exit, even after the kill.
+  const discovery = await discoverOpenCode(
+    fakeProcesses(defaultAcpAgent, [], {
+      after: commandReport([{ name: "review", description: "Review" }]),
+      kills,
+      staysAlive: true,
+    }),
+    withCommands(uniqueWorkspace(), { deadline }),
+  );
+  assertEquals(Date.now() < deadline, true);
+  assertEquals(discovery.models.length, 3);
+  assertEquals(discovery.commands, [{ name: "review", description: "Review" }]);
+  assertEquals(kills.count, 1);
+});
+
 Deno.test("a failed discovery is not reused, while unknown commands are", async () => {
   const spawns: HostChildProcessOptions[] = [];
   let failing = true;
@@ -557,6 +650,8 @@ function fakeProcesses(
     afterDelayMs?: number;
     /** Counts the probe processes ended. */
     kills?: { count: number };
+    /** A kill is accepted, yet the process neither closes its streams nor exits. */
+    staysAlive?: boolean;
   } = {},
 ): HostProcesses {
   return {
@@ -619,7 +714,11 @@ function fakeProcesses(
         },
         closeStdin: () => Promise.resolve(),
         kill: () => {
-          if (open) {
+          if (notifications.staysAlive) {
+            if (notifications.kills !== undefined) {
+              notifications.kills.count += 1;
+            }
+          } else if (open) {
             open = false;
             if (notifications.kills !== undefined) {
               notifications.kills.count += 1;
